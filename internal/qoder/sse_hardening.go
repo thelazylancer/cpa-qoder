@@ -154,18 +154,45 @@ func normalizeUsageIntegers(doc map[string]any) {
 	if !ok || u == nil {
 		return
 	}
-	for _, key := range []string{"prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens"} {
+	for _, key := range []string{"prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens", "prompt_cache_hit_tokens", "cached_tokens"} {
 		if v, exists := u[key]; exists {
 			if n, okInt := coerceNonNegInt64(v); okInt {
 				u[key] = n
 			}
 		}
 	}
-	if details, ok := u["prompt_tokens_details"].(map[string]any); ok && details != nil {
-		if v, exists := details["cached_tokens"]; exists {
-			if n, okInt := coerceNonNegInt64(v); okInt {
-				details["cached_tokens"] = n
+	// Normalize DeepSeek (prompt_cache_hit_tokens) / Qwen (completion_tokens_details.cached_tokens)
+	// into standard OpenAI prompt_tokens_details.cached_tokens while preserving original keys.
+	var cachedVal int64
+	var pdet map[string]any
+	if d, ok := u["prompt_tokens_details"].(map[string]any); ok && d != nil {
+		pdet = d
+		if n, okInt := coerceNonNegInt64(d["cached_tokens"]); okInt {
+			d["cached_tokens"] = n
+			cachedVal = n
+		}
+	}
+	if cachedVal == 0 {
+		var cdet map[string]any
+		if d, ok := u["completion_tokens_details"].(map[string]any); ok && d != nil {
+			cdet = d
+		}
+		for _, cand := range []any{
+			u["cached_tokens"],
+			u["prompt_cache_hit_tokens"],
+			cdet["cached_tokens"],
+		} {
+			if n, okInt := coerceNonNegInt64(cand); okInt && n > 0 {
+				cachedVal = n
+				break
 			}
+		}
+		if cachedVal > 0 {
+			if pdet == nil {
+				pdet = map[string]any{}
+				u["prompt_tokens_details"] = pdet
+			}
+			pdet["cached_tokens"] = cachedVal
 		}
 	}
 }

@@ -24,6 +24,11 @@ type YAMLConfig struct {
 	ModelEfforts              map[string]string `yaml:"model_efforts"`
 	IdentityGuard             *bool             `yaml:"identity_guard"`
 	DeepSeekReasoningBackfill *bool             `yaml:"deepseek_reasoning_backfill"`
+	CosyProfile               string            `yaml:"cosy_profile"`
+	QueueProtocol             *bool             `yaml:"queue_protocol"`
+	MergeSystemMessages       *bool             `yaml:"merge_system_messages"`
+	ToolResultKeepChars       *int              `yaml:"tool_result_keep_chars"`
+	ToolResultProtectTail     *int              `yaml:"tool_result_protect_tail"`
 	MaxBodyMB                 *int              `yaml:"max_body_mb"`
 	QueueMaxWaits             *int              `yaml:"queue_max_waits"`
 	DesktopVersion            string            `yaml:"desktop_version"`
@@ -51,6 +56,11 @@ type RuntimeConfig struct {
 	ModelEfforts              map[string]string        `json:"model_efforts"`
 	IdentityGuard             bool                     `json:"identity_guard"`
 	DeepSeekReasoningBackfill bool                     `json:"deepseek_reasoning_backfill"`
+	CosyProfile               string                   `json:"cosy_profile"`
+	QueueProtocol             bool                     `json:"queue_protocol"`
+	MergeSystemMessages       bool                     `json:"merge_system_messages"`
+	ToolResultKeepChars       int                      `json:"tool_result_keep_chars"`
+	ToolResultProtectTail     int                      `json:"tool_result_protect_tail"`
 	MaxBodyMB                 int                      `json:"max_body_mb"`
 	QueueMaxWaits             int                      `json:"queue_max_waits"`
 	DesktopVersion            string                   `json:"desktop_version"`
@@ -60,7 +70,7 @@ type RuntimeConfig struct {
 	AccountOverrides          map[string]AccountPolicy `json:"account_overrides,omitempty"`
 }
 
-// DefaultRuntimeConfig returns production-hardened defaults for Qoder International.
+// DefaultRuntimeConfig returns production-hardened defaults aligned with Qoder desktop 0.6.12.
 func DefaultRuntimeConfig() RuntimeConfig {
 	return RuntimeConfig{
 		ModelPrefix:               "",
@@ -72,9 +82,14 @@ func DefaultRuntimeConfig() RuntimeConfig {
 		ModelEfforts:              map[string]string{},
 		IdentityGuard:             true,
 		DeepSeekReasoningBackfill: true,
+		CosyProfile:               "app",
+		QueueProtocol:             true,
+		MergeSystemMessages:       true,
+		ToolResultKeepChars:       3000,
+		ToolResultProtectTail:     3,
 		MaxBodyMB:                 29,
 		QueueMaxWaits:             2,
-		DesktopVersion:            "0.4.8",
+		DesktopVersion:            "0.6.12",
 		AccountOverrides:          map[string]AccountPolicy{},
 	}
 }
@@ -126,6 +141,21 @@ func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
 	}
 	cfg.ModelEfforts = cleanEfforts
 
+	if strings.EqualFold(strings.TrimSpace(cfg.CosyProfile), "cli") || strings.EqualFold(strings.TrimSpace(cfg.CosyProfile), "legacy") {
+		cfg.CosyProfile = "cli"
+	} else {
+		cfg.CosyProfile = "app"
+	}
+	if cfg.ToolResultKeepChars < 0 {
+		cfg.ToolResultKeepChars = 0
+	} else if cfg.ToolResultKeepChars > 50000 {
+		cfg.ToolResultKeepChars = 50000
+	}
+	if cfg.ToolResultProtectTail < 0 {
+		cfg.ToolResultProtectTail = 0
+	} else if cfg.ToolResultProtectTail > 20 {
+		cfg.ToolResultProtectTail = 20
+	}
 	if cfg.MaxBodyMB <= 0 {
 		cfg.MaxBodyMB = 29
 	} else if cfg.MaxBodyMB > 100 {
@@ -136,7 +166,7 @@ func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
 	} else if cfg.QueueMaxWaits > 5 {
 		cfg.QueueMaxWaits = 5
 	}
-	cfg.DesktopVersion = firstNonEmpty(cfg.DesktopVersion, "0.4.8")
+	cfg.DesktopVersion = firstNonEmpty(cfg.DesktopVersion, "0.6.12")
 	cfg.MachineToken = strings.TrimSpace(cfg.MachineToken)
 	cfg.MachineType = strings.TrimSpace(cfg.MachineType)
 	cfg.MachineCode = strings.TrimSpace(cfg.MachineCode)
@@ -161,7 +191,7 @@ func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
 
 func isValidEffort(e string) bool {
 	switch e {
-	case "none", "low", "medium", "high", "xhigh":
+	case "none", "low", "medium", "high", "xhigh", "max":
 		return true
 	default:
 		return false
@@ -199,6 +229,21 @@ func parseYAMLConfig(raw []byte) (RuntimeConfig, error) {
 	}
 	if y.DeepSeekReasoningBackfill != nil {
 		cfg.DeepSeekReasoningBackfill = *y.DeepSeekReasoningBackfill
+	}
+	if y.CosyProfile != "" {
+		cfg.CosyProfile = y.CosyProfile
+	}
+	if y.QueueProtocol != nil {
+		cfg.QueueProtocol = *y.QueueProtocol
+	}
+	if y.MergeSystemMessages != nil {
+		cfg.MergeSystemMessages = *y.MergeSystemMessages
+	}
+	if y.ToolResultKeepChars != nil {
+		cfg.ToolResultKeepChars = *y.ToolResultKeepChars
+	}
+	if y.ToolResultProtectTail != nil {
+		cfg.ToolResultProtectTail = *y.ToolResultProtectTail
 	}
 	if y.MaxBodyMB != nil {
 		cfg.MaxBodyMB = *y.MaxBodyMB
@@ -317,7 +362,7 @@ func (m MachineIdentity) Native() bool {
 // resolveCampaignIdentity picks credential fields -> per-account override -> global config.
 // If only half of a token/type pair is supplied, it returns empty identity rather than sending malformed headers.
 func (cfg RuntimeConfig) resolveCampaignIdentity(cred ResolvedCredential) MachineIdentity {
-	id := MachineIdentity{Version: firstNonEmpty(cfg.DesktopVersion, "0.4.8")}
+	id := MachineIdentity{Version: firstNonEmpty(cfg.DesktopVersion, "0.6.12")}
 	ov := cfg.AccountOverrides[cred.accountKey()]
 	id.Token = firstNonEmpty(cred.MachineToken, ov.MachineToken, cfg.MachineToken)
 	id.Type = firstNonEmpty(cred.MachineType, ov.MachineType, cfg.MachineType)

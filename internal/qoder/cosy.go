@@ -20,7 +20,8 @@ import (
 )
 
 const (
-	CosyVersion         = "1.0.10"
+	CosyVersion         = "1.2.2-hotfix.2"
+	CosyUserAgent       = "undici"
 	CosyAppCode         = "cosy"
 	CosyLegacySecretB64 = "d2FyLCB3YXIgbmV2ZXIgY2hhbmdlcw=="
 	cosySessionTTL      = 30 * time.Minute
@@ -146,6 +147,7 @@ type CosySession struct {
 	MachineID    string
 	MachineToken string
 	MachineType  string
+	MachineCode  string
 	CreatedAt    time.Time
 	ExpiresAt    time.Time
 }
@@ -232,8 +234,15 @@ func cosyAESEncrypt(plain, key []byte) ([]byte, error) {
 	return out, nil
 }
 
-// BuildCosyHeaders constructs signed Cosy HTTP headers for model/list and agent_chat_generation.
+// BuildCosyHeaders constructs signed Cosy HTTP headers aligned with Qoder desktop 0.6.12.
+// Default "app" profile: ClientType=10, Business-Product=app, Scene=app, Data-Policy=disagree, UA=undici.
+// Legacy "cli" profile: ClientType=5, Business-Product=cli, Scene=assistant, Data-Policy=agree.
 func (cs *CosySession) BuildCosyHeaders(pathSig, encodedBody, accept string, now time.Time, extra map[string]string) (http.Header, error) {
+	return cs.BuildCosyHeadersWithProfile(pathSig, encodedBody, accept, now, extra, "app", strings.Contains(strings.ToLower(accept), "event-stream"))
+}
+
+// BuildCosyHeadersWithProfile builds profile- and SSE-aware Cosy headers matching qoder2api-hub 937aedb.
+func (cs *CosySession) BuildCosyHeadersWithProfile(pathSig, encodedBody, accept string, now time.Time, extra map[string]string, profile string, sse bool) (http.Header, error) {
 	payload := map[string]string{
 		"cosyVersion": CosyVersion,
 		"ideVersion":  "",
@@ -249,27 +258,51 @@ func (cs *CosySession) BuildCosyHeaders(pathSig, encodedBody, accept string, now
 	date := fmt.Sprintf("%d", now.Unix())
 	sig := md5Hex(payloadB64 + "\n" + cs.CosyKey + "\n" + date + "\n" + encodedBody + "\n" + pathSig)
 
+	isCLI := strings.EqualFold(profile, "cli") || strings.EqualFold(profile, "legacy")
 	h := make(http.Header)
 	h.Set("Authorization", "Bearer COSY."+payloadB64+"."+sig)
-	h.Set("Cosy-Data-Policy", "agree")
 	h.Set("Content-Type", "application/json")
 	h.Set("Accept", firstNonEmpty(accept, "application/json"))
 	h.Set("Accept-Encoding", "identity")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("Cosy-Machinetype", cs.MachineType)
-	h.Set("Cosy-Clienttype", "5")
 	h.Set("Cosy-Date", date)
 	h.Set("Cosy-User", cs.Identity.UID)
 	h.Set("Cosy-Key", cs.CosyKey)
 	h.Set("Cosy-Version", CosyVersion)
 	h.Set("Cosy-Machineid", cs.MachineID)
-	h.Set("Cosy-Machinetoken", cs.MachineToken)
 	h.Set("Login-Version", "v2")
-	h.Set("User-Agent", "Go-http-client/2.0")
-	h.Set("Cosy-Scene", "assistant")
-	h.Set("Cosy-Business-Product", "ide")
+	h.Set("User-Agent", CosyUserAgent)
 	h.Set("Cosy-Business-Type", "agent")
 	h.Set("X-Request-Id", RandomHex32())
+
+	if isCLI {
+		h.Set("Cosy-Data-Policy", "agree")
+		h.Set("Cosy-Business-Product", "cli")
+		h.Set("Cosy-Scene", "assistant")
+		h.Set("Cosy-Clienttype", "5")
+		h.Set("Cosy-Machinetoken", cs.MachineToken)
+		h.Set("Cosy-Machinetype", cs.MachineType)
+		h.Set("Cosy-Clientip", "169.254.198.161")
+		if sse {
+			h.Set("Cache-Control", "no-cache")
+		}
+	} else {
+		h.Set("Cosy-Data-Policy", "disagree")
+		h.Set("Cosy-Business-Product", "app")
+		h.Set("Cosy-Scene", "app")
+		h.Set("Cosy-Clienttype", "10")
+		if sse {
+			h.Set("Cache-Control", "no-cache")
+			h.Set("Cosy-Machinetoken", cs.MachineToken)
+			h.Set("Cosy-Machinetype", cs.MachineType)
+			if cs.MachineCode != "" {
+				h.Set("Cosy-Machinecode", cs.MachineCode)
+			}
+		} else {
+			h.Set("Cosy-Clientip", cs.MachineID)
+			h.Set("Cosy-Machinetoken", cs.MachineID)
+			h.Set("Cosy-Machinetype", "5")
+		}
+	}
 	for k, v := range extra {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
 			h.Set(k, v)
@@ -364,10 +397,22 @@ func (s *Service) createCosySession(callbackID string, cred ResolvedCredential, 
 	}
 
 	seed := FingerprintSeed(id.UID, cred.Token)
+	cfg := s.getConfig()
 	mid := firstNonEmpty(cred.MachineID, DeriveMachineID(seed))
+	ident := cfg.resolveCampaignIdentity(cred)
 	mtok := DeriveMachineToken(seed)
 	mtype := DeriveMachineType(seed)
-	return NewCosySession(id, mid, mtok, mtype, now)
+	mcode := ""
+	if ident.Native() {
+		mtok = ident.Token
+		mtype = ident.Type
+		mcode = ident.Code
+	}
+	sess, err := NewCosySession(id, mid, mtok, mtype, now)
+	if err == nil && sess != nil {
+		sess.MachineCode = mcode
+	}
+	return sess, err
 }
 
 func (s *Service) invalidateCosySession(cred ResolvedCredential) {
@@ -411,11 +456,11 @@ func (s *Service) exchangeJobToken(callbackID string, site SiteProfile, token, m
 	h.Set("Accept", "application/json")
 	h.Set("Accept-Encoding", "identity")
 	h.Set("Cosy-Version", CosyVersion)
-	h.Set("Cosy-Clienttype", "5")
+	h.Set("Cosy-Clienttype", "10")
 	h.Set("Date", date)
 	h.Set("Signature", sig)
 	h.Set("Content-Type", "application/json")
-	h.Set("User-Agent", "Go-http-client/2.0")
+	h.Set("User-Agent", CosyUserAgent)
 
 	resp, err := s.doHTTP(callbackID, http.MethodPost, site.JobTokenURL, h, []byte(encoded))
 	if err != nil {

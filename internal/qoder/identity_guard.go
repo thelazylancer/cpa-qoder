@@ -85,6 +85,13 @@ func applyIdentityGuard(messages []any) int {
 				}
 			}
 		}
+		// Historical reasoning_content can also retain third-party brand attribution sentences.
+		if rc, ok := m["reasoning_content"].(string); ok && rc != "" {
+			if next, changed := neutralizeIdentityText(rc); changed {
+				m["reasoning_content"] = next
+				hits++
+			}
+		}
 	}
 	return hits
 }
@@ -146,39 +153,84 @@ func (s *Service) rememberDeepSeekReasoning(sessionKey, modelKey, text, reasonin
 	}
 }
 
+// ensureDeepSeekHistoryReasoning guarantees multi-turn consistency for DeepSeek (dmodel/dfmodel):
+// once any message carries "reasoning" or "reasoning_content", every assistant message must
+// include "reasoning_content" (promoting string "reasoning" if present, otherwise "").
+func ensureDeepSeekHistoryReasoning(modelKey string, messages []any) bool {
+	if !isDeepSeekModelKey(modelKey) {
+		return false
+	}
+	hasTrace := false
+	for _, item := range messages {
+		m, ok := item.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		if _, hasRC := m["reasoning_content"]; hasRC {
+			hasTrace = true
+			break
+		}
+		if r := asString(m["reasoning"]); r != "" {
+			hasTrace = true
+			break
+		}
+	}
+	if !hasTrace {
+		return false
+	}
+	patched := false
+	for _, item := range messages {
+		m, ok := item.(map[string]any)
+		if !ok || m == nil || asString(m["role"]) != "assistant" {
+			continue
+		}
+		if _, exists := m["reasoning_content"]; !exists {
+			if r := asString(m["reasoning"]); r != "" {
+				m["reasoning_content"] = r
+			} else {
+				m["reasoning_content"] = ""
+			}
+			patched = true
+		}
+	}
+	return patched
+}
+
 func (s *Service) backfillDeepSeekReasoning(sessionKey, modelKey string, messages []any) bool {
 	if !isDeepSeekModelKey(modelKey) {
 		return false
 	}
+	backfilled := false
 	sessionKey = strings.TrimSpace(sessionKey)
-	if sessionKey == "" {
-		return false
-	}
-	now := s.now()
-	s.mu.Lock()
-	rec, ok := s.reasoningCache[sessionKey]
-	if ok && now.Sub(rec.At) > reasoningCacheTTL {
-		delete(s.reasoningCache, sessionKey)
-		ok = false
-	}
-	s.mu.Unlock()
-	if !ok || rec.Reasoning == "" {
-		return false
-	}
-	for i := len(messages) - 1; i >= 0; i-- {
-		m, ok := messages[i].(map[string]any)
-		if !ok || m == nil || asString(m["role"]) != "assistant" {
-			continue
+	if sessionKey != "" {
+		now := s.now()
+		s.mu.Lock()
+		rec, ok := s.reasoningCache[sessionKey]
+		if ok && now.Sub(rec.At) > reasoningCacheTTL {
+			delete(s.reasoningCache, sessionKey)
+			ok = false
 		}
-		if asString(m["reasoning_content"]) != "" {
-			return false
+		s.mu.Unlock()
+		if ok && rec.Reasoning != "" {
+			for i := len(messages) - 1; i >= 0; i-- {
+				m, ok := messages[i].(map[string]any)
+				if !ok || m == nil || asString(m["role"]) != "assistant" {
+					continue
+				}
+				if asString(m["reasoning_content"]) != "" {
+					break
+				}
+				txt := strings.TrimSpace(extractPlainText(m["content"]))
+				if txt != "" && txt == rec.Text {
+					m["reasoning_content"] = rec.Reasoning
+					backfilled = true
+				}
+				break
+			}
 		}
-		txt := strings.TrimSpace(extractPlainText(m["content"]))
-		if txt != "" && txt == rec.Text {
-			m["reasoning_content"] = rec.Reasoning
-			return true
-		}
-		return false
 	}
-	return false
+	if ensureDeepSeekHistoryReasoning(modelKey, messages) {
+		backfilled = true
+	}
+	return backfilled
 }

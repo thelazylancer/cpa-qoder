@@ -28,8 +28,13 @@ const (
 
 	ChatPathWithQuery   = "/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
 	ModelsPathWithQuery = "/algo/api/v2/model/list?Encode=1"
+	ModelsV3Path        = "/qsvr/api/v3/model/list?categories=qcode"
+	QueueFinishPath     = "/algo/api/v2/service/ask/finish?Encode=1"
+	QueueStatusPath     = "/algo/api/v2/service/ask/queue/status"
 	ChatPathSig         = "/api/v2/service/pro/sse/agent_chat_generation"
 	ModelsPathSig       = "/api/v2/model/list"
+	QueueFinishPathSig  = "/api/v2/service/ask/finish"
+	QueueStatusPathSig  = "/api/v2/service/ask/queue/status"
 
 	RefreshLeadSeconds = 600
 
@@ -48,23 +53,42 @@ type SiteProfile struct {
 	ProviderName      string
 	DeviceLoginBase   string
 	OpenAPIBase       string
+	OpenAPIFallbacks  []string
 	ChatGateways      []string
 	ModelListGateways []string
 	JobTokenURL       string
 }
 
+func (p SiteProfile) openAPICandidates() []string {
+	out := make([]string, 0, 1+len(p.OpenAPIFallbacks))
+	seen := map[string]bool{}
+	add := func(raw string) {
+		b := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if b != "" && !seen[b] {
+			seen[b] = true
+			out = append(out, b)
+		}
+	}
+	add(p.OpenAPIBase)
+	for _, fb := range p.OpenAPIFallbacks {
+		add(fb)
+	}
+	return out
+}
+
 var (
-	// SiteIntl is the primary default profile (Qoder Global).
-	// ChatGateways places api3 first (matches official 0.4.8 endpoint cache, avoiding slow api1).
+	// SiteIntl is the primary default profile (Qoder Global, aligned with desktop 0.6.12).
+	// Primary host is api.qoder.sh with fallbacks api3 -> api2 -> api1 (openapi fallback openapi.qoder.sh).
 	SiteIntl = SiteProfile{
 		ID:                "global",
 		Label:             "Global",
 		ProviderID:        ProviderIntl,
 		ProviderName:      ProviderIntlName,
 		DeviceLoginBase:   "https://qoder.com/device/selectAccounts",
-		OpenAPIBase:       "https://openapi.qoder.sh",
-		ChatGateways:      []string{"https://api3.qoder.sh", "https://api2.qoder.sh"},
-		ModelListGateways: []string{"https://api2.qoder.sh", "https://api3.qoder.sh"},
+		OpenAPIBase:       "https://api.qoder.sh",
+		OpenAPIFallbacks:  []string{"https://openapi.qoder.sh"},
+		ChatGateways:      []string{"https://api.qoder.sh", "https://api3.qoder.sh", "https://api2.qoder.sh", "https://api1.qoder.sh"},
+		ModelListGateways: []string{"https://api.qoder.sh", "https://api2.qoder.sh", "https://api3.qoder.sh"},
 		JobTokenURL:       "https://center.qoder.sh/algo/api/v3/user/jobToken?Encode=1",
 	}
 	SiteCN = SiteProfile{
@@ -74,6 +98,7 @@ var (
 		ProviderName:      ProviderCNName,
 		DeviceLoginBase:   "https://qoder.com.cn/device/selectAccounts",
 		OpenAPIBase:       "https://openapi.qoder.com.cn",
+		OpenAPIFallbacks:  []string{"https://gateway.qoder.com.cn"},
 		ChatGateways:      []string{"https://gateway.qoder.com.cn"},
 		ModelListGateways: []string{"https://gateway.qoder.com.cn"},
 		JobTokenURL:       "https://gateway.qoder.com.cn/algo/api/v3/user/jobToken?Encode=1",

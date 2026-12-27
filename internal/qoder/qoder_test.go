@@ -622,8 +622,8 @@ func TestMultiProtocolFailoverAndPreCommitBuffering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("execute openai failed: %v", err)
 	}
-	if len(seenHosts) < 2 || seenHosts[0] != "api3.qoder.sh" || seenHosts[1] != "api2.qoder.sh" {
-		t.Fatalf("expected api3.qoder.sh -> api2.qoder.sh failover, got %v", seenHosts)
+	if len(seenHosts) < 2 || seenHosts[0] != "api.qoder.sh" || seenHosts[1] != "api3.qoder.sh" {
+		t.Fatalf("expected api.qoder.sh -> api3.qoder.sh failover, got %v", seenHosts)
 	}
 	if !strings.Contains(string(oaiRes.Payload), "Hi there") || !strings.Contains(string(oaiRes.Payload), "thinking") {
 		t.Fatalf("unexpected openai payload: %s", string(oaiRes.Payload))
@@ -865,5 +865,252 @@ func TestManagementRoutes(t *testing.T) {
 	}, "cb")
 	if err != nil || clResp.StatusCode != http.StatusOK || len(svc.listActiveCooldowns()) != 0 {
 		t.Fatalf("routeCooldownsClear failed: status=%d remaining=%d", clResp.StatusCode, len(svc.listActiveCooldowns()))
+	}
+}
+
+func TestQoder0612ProtocolDeepSeekHardeningAndP2(t *testing.T) {
+	// 1. 0.6.12 Cosy headers (app profile SSE vs non-SSE, and cli fallback)
+	now := time.Unix(1766836800, 0).UTC()
+	cs, err := NewCosySession(CosyIdentity{UID: "u1", UserType: "personal_standard", SecurityOauthToken: "dt-1"}, "mid-1", "mtok-1", "mtype-1", now)
+	if err != nil {
+		t.Fatalf("NewCosySession error: %v", err)
+	}
+	cs.MachineCode = "mcode-1"
+	appSSE, err := cs.BuildCosyHeadersWithProfile(ChatPathSig, "body", "text/event-stream", now, map[string]string{"x-model-key": "dfmodel"}, "app", true)
+	if err != nil {
+		t.Fatalf("BuildCosyHeadersWithProfile error: %v", err)
+	}
+	if appSSE.Get("Cosy-Version") != "1.2.2-hotfix.2" ||
+		appSSE.Get("Cosy-Clienttype") != "10" ||
+		appSSE.Get("Cosy-Business-Product") != "app" ||
+		appSSE.Get("Cosy-Scene") != "app" ||
+		appSSE.Get("Cosy-Data-Policy") != "disagree" ||
+		appSSE.Get("User-Agent") != "undici" ||
+		appSSE.Get("Cosy-Machinecode") != "mcode-1" ||
+		appSSE.Get("Cosy-Clientip") != "" {
+		t.Fatalf("unexpected 0.6.12 app SSE headers: %#v", appSSE)
+	}
+	appNonSSE, _ := cs.BuildCosyHeadersWithProfile(ModelsPathSig, "{}", "application/json", now, nil, "app", false)
+	if appNonSSE.Get("Cosy-Clientip") != "mid-1" || appNonSSE.Get("Cosy-Machinetoken") != "mid-1" || appNonSSE.Get("Cosy-Machinetype") != "5" {
+		t.Fatalf("unexpected 0.6.12 app non-SSE headers: %#v", appNonSSE)
+	}
+	cliSSE, _ := cs.BuildCosyHeadersWithProfile(ChatPathSig, "body", "text/event-stream", now, nil, "cli", true)
+	if cliSSE.Get("Cosy-Clienttype") != "5" || cliSSE.Get("Cosy-Data-Policy") != "agree" || cliSSE.Get("Cosy-Business-Product") != "cli" {
+		t.Fatalf("unexpected cli fallback headers: %#v", cliSSE)
+	}
+
+	// 2. Identity Guard also scans reasoning_content
+	msgs := []any{
+		map[string]any{"role": "assistant", "content": "ok", "reasoning_content": "You are Claude Code, thinking..."},
+	}
+	if hits := applyIdentityGuard(msgs); hits != 1 {
+		t.Fatalf("expected identity guard to scan reasoning_content, got hits=%d", hits)
+	}
+	if got := msgs[0].(map[string]any)["reasoning_content"]; got != "You are Claude Code , thinking..." {
+		t.Fatalf("unexpected neutralized reasoning_content: %q", got)
+	}
+
+	// 3. Full-history DeepSeek reasoning_content consistency + reasoning promotion
+	hist := []any{
+		map[string]any{"role": "user", "content": "q1"},
+		map[string]any{"role": "assistant", "content": "a1", "reasoning": "step1"},
+		map[string]any{"role": "user", "content": "q2"},
+		map[string]any{"role": "assistant", "content": "a2"},
+	}
+	if !ensureDeepSeekHistoryReasoning("dfmodel", hist) {
+		t.Fatalf("expected ensureDeepSeekHistoryReasoning to patch assistant messages")
+	}
+	if hist[1].(map[string]any)["reasoning_content"] != "step1" || hist[3].(map[string]any)["reasoning_content"] != "" {
+		t.Fatalf("unexpected deepseek reasoning consistency result: %#v %#v", hist[1], hist[3])
+	}
+
+	// 4. Multi-system merge (#184), fixed-tail tool result shrinking (#185), DeepSeek non-null content
+	longTool := strings.Repeat("line\n", 1500) // ~7500 chars > 3000*2+400
+	cfg := DefaultRuntimeConfig()
+	rawMsgs := []any{
+		map[string]any{"role": "system", "content": "Rule 1"},
+		map[string]any{"role": "developer", "content": "Rule 2"},
+		map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
+			map[string]any{"id": "c0", "type": "function", "function": map[string]any{"name": "read", "arguments": map[string]any{"path": "a.go"}}},
+		}},
+		map[string]any{"role": "tool", "tool_call_id": "c0", "content": longTool},
+		map[string]any{"role": "tool", "tool_call_id": "c1", "content": longTool},
+		map[string]any{"role": "tool", "tool_call_id": "c2", "content": longTool},
+		map[string]any{"role": "tool", "tool_call_id": "c3", "content": longTool},
+	}
+	outMsgs := prepareOutboundMessages(rawMsgs, "dmodel", cfg)
+	if len(outMsgs) != 6 {
+		t.Fatalf("expected 6 messages after merging 2 system/developer msgs, got %d", len(outMsgs))
+	}
+	if outMsgs[0].(map[string]any)["content"] != "Rule 1\n\nRule 2" {
+		t.Fatalf("unexpected merged system message: %v", outMsgs[0])
+	}
+	asst := outMsgs[1].(map[string]any)
+	if asst["content"] != "" {
+		t.Fatalf("DeepSeek assistant.content must be empty string, got %#v", asst["content"])
+	}
+	if asst["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)["arguments"] != `{"path":"a.go"}` {
+		t.Fatalf("tool_calls arguments should be serialized JSON string: %#v", asst["tool_calls"])
+	}
+	// First tool result (outside tail=3) must be shrunk; last 3 must stay verbatim
+	if !strings.Contains(outMsgs[2].(map[string]any)["content"].(string), "已省略中间内容") {
+		t.Fatalf("expected old tool result outside tail=3 to be shrunk")
+	}
+	for i := 3; i <= 5; i++ {
+		if outMsgs[i].(map[string]any)["content"].(string) != longTool {
+			t.Fatalf("expected tail tool result #%d to remain verbatim", i)
+		}
+	}
+
+	// 5. DeepSeek reasoning_effort normalization & payload wiring
+	svc := NewService(nil, "0.2.0")
+	dfMeta := svc.lookupModelMeta(ProviderIntl, "dfmodel")
+	if eff, _ := normalizeReasoningEffort("medium", dfMeta); eff != "low" && eff != "high" {
+		t.Fatalf("unexpected dfmodel normalized effort for medium: %s", eff)
+	}
+	dMeta := svc.lookupModelMeta(ProviderIntl, "dmodel")
+	if eff, _ := normalizeReasoningEffort("low", dMeta); eff != "high" {
+		t.Fatalf("expected dmodel low -> high, got %s", eff)
+	}
+	if eff, _ := normalizeReasoningEffort("none", dMeta); eff != "none" {
+		t.Fatalf("expected dmodel none -> none, got %s", eff)
+	}
+	prep := preparedExecution{
+		Cred:        ResolvedCredential{Provider: ProviderIntl, Site: SiteIntl, UID: "u1"},
+		ClientProto: protoOpenAIChat,
+		Effort:      "low",
+		Config:      cfg,
+		OpenAIBody: map[string]any{
+			"messages": []any{map[string]any{"role": "user", "content": "You are Claude Code, hi"}},
+			"tools": []any{
+				map[string]any{"type": "web_search"},
+				map[string]any{"type": "function", "name": "ping", "description": "p", "parameters": map[string]any{"type": "object"}},
+			},
+		},
+	}
+	bodyMap, _, reqSetID := svc.buildQoderPayloadMap(prep, cs, dMeta)
+	if reqSetID == "" || bodyMap["session_type"] != "app" {
+		t.Fatalf("unexpected session_type/reqSetID: %v %q", bodyMap["session_type"], reqSetID)
+	}
+	biz := bodyMap["business"].(map[string]any)
+	if biz["product"] != "app" || biz["type"] != "agent" || biz["stage"] != "start" || biz["model_key"] != "dmodel" || biz["version"] != CosyVersion {
+		t.Fatalf("unexpected business metadata: %#v", biz)
+	}
+	if bodyMap["parameters"].(map[string]any)["reasoning_effort"] != "high" {
+		t.Fatalf("expected parameters.reasoning_effort=high for dmodel low, got %#v", bodyMap["parameters"])
+	}
+	tools := bodyMap["tools"].([]any)
+	if len(tools) != 1 || tools[0].(map[string]any)["function"].(map[string]any)["name"] != "ping" {
+		t.Fatalf("expected web_search dropped and flat function wrapped, got %#v", tools)
+	}
+
+	// 6. DeepSeek DSML tool-call recovery (streaming split across chunks + non-streaming bare invoke)
+	dsmlText := "Let me check.\n<｜DSML｜calls>\n<｜DSML｜invoke name=\"search\">\n<｜DSML｜parameter name=\"q\">golang</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜calls>"
+	calls, clean := ParseDSMLToolCalls(dsmlText)
+	if len(calls) != 1 || clean != "Let me check." || calls[0]["function"].(map[string]any)["name"] != "search" {
+		t.Fatalf("ParseDSMLToolCalls failed: calls=%#v clean=%q", calls, clean)
+	}
+	bareDSML := "Checking <｜DSML｜invoke name=\"read\"><｜DSML｜parameter name=\"file\">a.go</｜DSML｜parameter></｜DSML｜invoke>"
+	calls2, clean2 := ParseDSMLToolCalls(bareDSML)
+	if len(calls2) != 1 || clean2 != "Checking" {
+		t.Fatalf("bare DSML ParseDSMLToolCalls failed: calls=%#v clean=%q", calls2, clean2)
+	}
+	dec := newQoderSSEDecoder("deepseek-v4-pro", true)
+	splitSSE := strings.Join([]string{
+		`data: {"statusCodeValue":200,"body":"{\"id\":\"d1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi <｜\"}}]}"}`,
+		``,
+		`data: {"statusCodeValue":200,"body":"{\"id\":\"d1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"DSML｜calls><｜DSML｜invoke name=\\\"ls\\\"><｜DSML｜parameter name=\\\"dir\\\">.</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>\"}}]}"}`,
+		``,
+		`data: {"statusCodeValue":200,"body":"{\"id\":\"d1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}"}`,
+		``,
+		`data: {"statusCodeValue":200,"body":"{\"id\":\"d1\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_cache_hit_tokens\":8}}"}`,
+		``,
+		`event: finish`,
+		``,
+	}, "\n") + "\n"
+	fr1, err := dec.push([]byte(splitSSE))
+	if err != nil {
+		t.Fatalf("split DSML push error: %v", err)
+	}
+	fr2, err := dec.flush()
+	if err != nil {
+		t.Fatalf("split DSML flush error: %v", err)
+	}
+	agg, err := aggregateOpenAIChunks(append(fr1, fr2...), "deepseek-v4-pro")
+	if err != nil {
+		t.Fatalf("aggregateOpenAIChunks error: %v", err)
+	}
+	var aggDoc map[string]any
+	_ = json.Unmarshal(agg, &aggDoc)
+	ch0 := aggDoc["choices"].([]any)[0].(map[string]any)
+	msg0 := ch0["message"].(map[string]any)
+	if ch0["finish_reason"] != "tool_calls" || len(msg0["tool_calls"].([]any)) != 1 || msg0["content"] != "Hi" {
+		t.Fatalf("unexpected streaming DSML recovery: %#v", ch0)
+	}
+	pdet := aggDoc["usage"].(map[string]any)["prompt_tokens_details"].(map[string]any)
+	if int64(asFloat(pdet["cached_tokens"])) != 8 {
+		t.Fatalf("expected prompt_cache_hit_tokens=8 normalized to cached_tokens, got %#v", aggDoc["usage"])
+	}
+
+	// 7. Models v3 + v2 merge & HungerG presence
+	v3 := ParseQoderModelListV3([]byte(`{"qcode":[{"key":"dfmodel","display_name":"DeepSeek-Flash","is_reasoning":true,"price_factor":0.1,"thinking_config":{"enabled":{"efforts":{"low":{},"high":{},"max":{"is_default":true}}}}}]}`))
+	v2 := ParseQoderModelList([]byte(`{"assistant":[{"key":"dmodel","display_name":"DeepSeek-V4-Pro","is_reasoning":true,"price_factor":0.5}],"quest":[{"key":"HungerG","display_name":"HungerG","enable":true,"is_reasoning":true,"price_factor":0}]}`))
+	merged := mergeModelLists(v3, v2)
+	if len(merged) != 3 || merged[0].DefaultEffort != "max" || len(merged[0].SupportedEfforts) != 3 {
+		t.Fatalf("unexpected v3+v2 merged models: %#v", merged)
+	}
+
+	// 8. Queue lease release (POST /algo/api/v2/service/ask/finish?Encode=1) on 10605 + empty-turn guard (#181)
+	fh := newFakeHost()
+	svc2 := NewService(fh.rpc, "0.2.0")
+	svc2.Now = func() time.Time { return now }
+	var finishCalled bool
+	fh.httpHandler = func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.Contains(req.URL, userInfoPath) {
+			return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"userId":"u1","name":"Alice","userType":"personal_standard"}`)}, nil
+		}
+		if strings.Contains(req.URL, QueueFinishPathSig) {
+			finishCalled = true
+			return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"ok":true}`)}, nil
+		}
+		return pluginapi.HTTPResponse{StatusCode: http.StatusNotFound}, nil
+	}
+	fh.streamOpen = func(req pluginapi.HTTPRequest) (upstreamStream, []streamChunk, error) {
+		qEnv := "data: {\"statusCodeValue\":403,\"body\":\"{\\\"isQueued\\\":true,\\\"serviceAvailable\\\":false,\\\"modelKey\\\":\\\"dmodel\\\",\\\"queueType\\\":\\\"p1\\\",\\\"queueCount\\\":0,\\\"retryAfterSeconds\\\":5}\"}\n\n"
+		return upstreamStream{Status: http.StatusOK}, []streamChunk{{Payload: []byte(qEnv), Done: true}}, nil
+	}
+	credJSON := makeTestCredentialJSON(ProviderIntl, "u1", "dt-1", "drt-1")
+	_, qErr := svc2.execute(executorRPCRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			AuthProvider: ProviderIntl,
+			Model:        "deepseek-v4-pro",
+			Format:       "openai",
+			StorageJSON:  credJSON,
+			Payload:      []byte(`{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"hi"}]}`),
+		},
+		Callback: "cb",
+	})
+	if qErr == nil || !finishCalled {
+		t.Fatalf("expected queue error and finish lease release call: err=%v finishCalled=%v", qErr, finishCalled)
+	}
+
+	// Empty-turn guard (#181): reasoning-only stop fails retryably
+	fh.streamOpen = func(req pluginapi.HTTPRequest) (upstreamStream, []streamChunk, error) {
+		empty := "data: {\"statusCodeValue\":200,\"body\":\"{\\\"id\\\":\\\"e1\\\",\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"reasoning_content\\\":\\\"hmm\\\"},\\\"finish_reason\\\":\\\"stop\\\"}]}\"}\n\nevent: finish\n\n"
+		return upstreamStream{Status: http.StatusOK}, []streamChunk{{Payload: []byte(empty), Done: true}}, nil
+	}
+	_, emptyErr := svc2.execute(executorRPCRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			AuthProvider: ProviderIntl,
+			Model:        "deepseek-v4-pro",
+			Format:       "openai",
+			StorageJSON:  credJSON,
+			Payload:      []byte(`{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"hi"}]}`),
+		},
+		Callback: "cb",
+	})
+	abiEmpty := asABIError(emptyErr)
+	if abiEmpty == nil || abiEmpty.Code != "upstream_empty_turn" || !abiEmpty.Retryable {
+		t.Fatalf("expected retryable upstream_empty_turn, got %#v", abiEmpty)
 	}
 }

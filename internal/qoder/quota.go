@@ -85,25 +85,35 @@ func (s *Service) fetchQuotaSnapshot(callbackID string, cred ResolvedCredential,
 		FetchedAt:  now,
 	}
 
-	// Primary source: /sash/api/v2/me/usage
+	// Primary source: /sash/api/v2/me/usage (with OpenAPI host fallback)
 	got := false
-	if resp, err := s.doHTTP(callbackID, http.MethodGet, cred.Site.OpenAPIBase+sashUsagePath, h, nil); err == nil && resp.StatusCode == http.StatusOK {
-		var raw map[string]any
-		if json.Unmarshal(resp.Body, &raw) == nil && raw != nil {
-			if usage, ok := raw["qoderUsage"].(map[string]any); ok && usage != nil {
-				snap.UserQuota = extractQuotaBucket(usage, "userQuota")
-				snap.AddonQuota = extractQuotaBucket(usage, "addOnQuota")
-				snap.OrgPackage = extractOrgPackage(usage)
-				if snap.UserQuota != nil || snap.AddonQuota != nil || snap.OrgPackage != nil {
-					got = true
+	for _, base := range cred.Site.openAPICandidates() {
+		if resp, err := s.doHTTP(callbackID, http.MethodGet, base+sashUsagePath, h, nil); err == nil && resp.StatusCode == http.StatusOK {
+			var raw map[string]any
+			if json.Unmarshal(resp.Body, &raw) == nil && raw != nil {
+				if usage, ok := raw["qoderUsage"].(map[string]any); ok && usage != nil {
+					snap.UserQuota = extractQuotaBucket(usage, "userQuota")
+					snap.AddonQuota = extractQuotaBucket(usage, "addOnQuota")
+					snap.OrgPackage = extractOrgPackage(usage)
+					if snap.UserQuota != nil || snap.AddonQuota != nil || snap.OrgPackage != nil {
+						got = true
+						break
+					}
 				}
 			}
 		}
 	}
 
-	// Fallback source: /api/v2/quota/usage
+	// Fallback source: /api/v2/quota/usage (with OpenAPI host fallback)
 	if !got {
-		resp, err := s.doHTTP(callbackID, http.MethodGet, cred.Site.OpenAPIBase+legacyQuotaPath, h, nil)
+		var resp pluginapi.HTTPResponse
+		var err error
+		for _, base := range cred.Site.openAPICandidates() {
+			resp, err = s.doHTTP(callbackID, http.MethodGet, base+legacyQuotaPath, h, nil)
+			if err == nil && resp.StatusCode < 500 {
+				break
+			}
+		}
 		if err != nil {
 			return QuotaSnapshot{}, err
 		}
@@ -328,7 +338,7 @@ func campaignHeaders(bearer string, id MachineIdentity) http.Header {
 	h := make(http.Header)
 	h.Set("Authorization", "Bearer "+bearer)
 	h.Set("Cosy-Clienttype", "10")
-	h.Set("Cosy-Version", firstNonEmpty(id.Version, "0.4.8"))
+	h.Set("Cosy-Version", firstNonEmpty(id.Version, "0.6.12"))
 	h.Set("Accept", "application/json")
 	h.Set("Accept-Language", "zh-CN")
 	h.Set("User-Agent", "Qoder")
@@ -391,7 +401,15 @@ func (s *Service) checkinAccount(callbackID string, cred ResolvedCredential) Che
 	id := cfg.resolveCampaignIdentity(cred)
 	headers := campaignHeaders(bearer, id)
 
-	listResp, err := s.doHTTP(callbackID, http.MethodGet, cred.Site.OpenAPIBase+campaignsPath+"?forceRefresh=true", headers, nil)
+	var listResp pluginapi.HTTPResponse
+	var activeBase string
+	for _, base := range cred.Site.openAPICandidates() {
+		listResp, err = s.doHTTP(callbackID, http.MethodGet, base+campaignsPath+"?forceRefresh=true", headers, nil)
+		activeBase = base
+		if err == nil && listResp.StatusCode < 500 {
+			break
+		}
+	}
 	if err != nil {
 		res.Message = err.Error()
 		return res
@@ -401,7 +419,8 @@ func (s *Service) checkinAccount(callbackID string, cred ResolvedCredential) Che
 		return res
 	}
 	var payload struct {
-		Campaigns []qoderCampaign `json:"campaigns"`
+		ShowCampaign *bool           `json:"showCampaign"`
+		Campaigns    []qoderCampaign `json:"campaigns"`
 	}
 	if json.Unmarshal(listResp.Body, &payload) != nil {
 		res.Message = "malformed campaigns JSON"
@@ -439,7 +458,7 @@ func (s *Service) checkinAccount(callbackID string, cred ResolvedCredential) Che
 				res.Message = fmt.Sprintf("新一轮签到窗口 %02d:00 (UTC+8) 开启", dailyRoundHour)
 				return res
 			}
-			claimURL := cred.Site.OpenAPIBase + campaignsPath + "/" + current.CampaignID + "/claim"
+			claimURL := activeBase + campaignsPath + "/" + current.CampaignID + "/claim"
 			claimResp, cErr := s.doHTTP(callbackID, http.MethodPost, claimURL, headers, []byte("{}"))
 			if cErr != nil {
 				res.Message = cErr.Error()
@@ -505,7 +524,13 @@ func (s *Service) checkinAccount(callbackID string, cred ResolvedCredential) Che
 		return res
 	}
 	res.Status = "no_campaign"
-	if cred.Site.ProviderID == ProviderIntl && !id.Native() {
+	if payload.ShowCampaign != nil && !*payload.ShowCampaign {
+		msg := "上游未展示活动（showCampaign=false），仅凭此状态无法判断账号资格；新号需先在官方桌面端登录一次"
+		if cred.Site.ProviderID == ProviderIntl && !id.Native() {
+			msg += "。国际版活动需配置官方桌面端 runtime-info 的 machine_token + machine_type"
+		}
+		res.Message = msg
+	} else if cred.Site.ProviderID == ProviderIntl && !id.Native() {
 		res.Message = "国际版活动需配置官方桌面端 runtime-info 的 machine_token + machine_type"
 	} else {
 		res.Message = "当前无可用签到活动"
@@ -521,7 +546,15 @@ func (s *Service) claimProUpgrade(callbackID string, cred ResolvedCredential) (o
 	cfg := s.getConfig()
 	headers := campaignHeaders(bearer, cfg.resolveCampaignIdentity(cred))
 
-	eligResp, err := s.doHTTP(callbackID, http.MethodGet, cred.Site.OpenAPIBase+proEligibilityPath, headers, nil)
+	var eligResp pluginapi.HTTPResponse
+	var activeBase string
+	for _, base := range cred.Site.openAPICandidates() {
+		eligResp, err = s.doHTTP(callbackID, http.MethodGet, base+proEligibilityPath, headers, nil)
+		activeBase = base
+		if err == nil && eligResp.StatusCode < 500 {
+			break
+		}
+	}
 	if err != nil {
 		return false, "error", err.Error()
 	}
@@ -531,7 +564,7 @@ func (s *Service) claimProUpgrade(callbackID string, cred ResolvedCredential) (o
 	if eligResp.StatusCode != http.StatusOK {
 		return false, "error", fmt.Sprintf("eligibility HTTP %d", eligResp.StatusCode)
 	}
-	claimResp, err := s.doHTTP(callbackID, http.MethodPost, cred.Site.OpenAPIBase+proClaimPath, headers, []byte("{}"))
+	claimResp, err := s.doHTTP(callbackID, http.MethodPost, activeBase+proClaimPath, headers, []byte("{}"))
 	if err != nil {
 		return false, "error", err.Error()
 	}

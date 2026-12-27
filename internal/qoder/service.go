@@ -76,7 +76,7 @@ func NewService(rpc RPC, version string) *Service {
 	return &Service{
 		ctx:            ctx,
 		cancel:         cancel,
-		version:        firstNonEmpty(version, "0.1.0"),
+		version:        firstNonEmpty(version, "0.2.0"),
 		cfg:            DefaultRuntimeConfig(),
 		RPC:            rpc,
 		policy:         HostPolicy{},
@@ -209,8 +209,13 @@ func (s *Service) registration() map[string]any {
 			Logo:             pluginLogoDataURI,
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "model_prefix", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Optional prefix for exposed model IDs (e.g. qoder-intl)."},
+				{Name: "cosy_profile", Type: pluginapi.ConfigFieldTypeString, Default: "app", Description: "Cosy header profile: app (Qoder desktop 0.6.12) or cli (legacy)."},
+				{Name: "queue_protocol", Type: pluginapi.ConfigFieldTypeBoolean, Default: true, Description: "Release stuck queue leases via /algo/api/v2/service/ask/finish on 10605."},
 				{Name: "identity_guard", Type: pluginapi.ConfigFieldTypeBoolean, Default: true, Description: "Neutralize third-party agent attribution phrases to avoid 403/10605 fake-queue rejections."},
 				{Name: "deepseek_reasoning_backfill", Type: pluginapi.ConfigFieldTypeBoolean, Default: true, Description: "Cache and backfill reasoning_content on multi-turn DeepSeek requests."},
+				{Name: "merge_system_messages", Type: pluginapi.ConfigFieldTypeBoolean, Default: true, Description: "Merge all system/developer messages in order (#184)."},
+				{Name: "tool_result_keep_chars", Type: pluginapi.ConfigFieldTypeNumber, Default: 3000, Description: "Keep N chars on head and tail of old tool results (0 disables, #185)."},
+				{Name: "tool_result_protect_tail", Type: pluginapi.ConfigFieldTypeNumber, Default: 3, Description: "Number of most recent tool results preserved verbatim (#185)."},
 				{Name: "max_body_mb", Type: pluginapi.ConfigFieldTypeNumber, Default: 29, Description: "Preflight encoded body size limit (MB) for Alibaba SLB 30MB RST guard."},
 				{Name: "allowed_hosts", Type: pluginapi.ConfigFieldTypeArray, Description: "Additional trusted HTTPS upstream hostnames."},
 			},

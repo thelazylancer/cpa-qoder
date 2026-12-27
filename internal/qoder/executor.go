@@ -361,18 +361,182 @@ func (s *Service) prepareExecution(req executorRPCRequest) (preparedExecution, e
 	}, nil
 }
 
-func (s *Service) buildQoderPayloadMap(prep preparedExecution, cs *CosySession, meta ModelMeta) (map[string]any, string) {
+const toolResultOmitMarker = "\n[[qoder-proxy: 已省略中间内容；如需完整内容，请重新调用对应工具或读取原始内容]]\n"
+
+func isCompleteJSONText(s string) bool {
+	t := strings.TrimSpace(s)
+	if len(t) < 2 || (t[0] != '{' && t[0] != '[') {
+		return false
+	}
+	return json.Valid([]byte(t))
+}
+
+func shrinkToolResultText(text string, keep int) string {
+	if keep <= 0 {
+		return text
+	}
+	const margin = 400
+	runes := []rune(text)
+	if len(runes) <= keep*2+margin {
+		return text
+	}
+	if isCompleteJSONText(text) && len(runes) <= keep*4 {
+		return text
+	}
+	head := string(runes[:keep])
+	if nl := strings.LastIndex(head, "\n"); nl > len(head)/2 {
+		head = head[:nl]
+	}
+	tail := string(runes[len(runes)-keep:])
+	if nl := strings.Index(tail, "\n"); nl >= 0 && nl < len(tail)/2 {
+		tail = tail[nl+1:]
+	}
+	return head + toolResultOmitMarker + tail
+}
+
+// prepareOutboundMessages applies qoder2api-hub P0/P1/P2 message hardening:
+//   - merges all system/developer messages in order (#184)
+//   - shrinks old tool results outside the fixed tail window (#185, prefix-cache safe)
+//   - enforces non-null string content for DeepSeek (dmodel/dfmodel) and stringified tool arguments
+func prepareOutboundMessages(msgs []any, modelKey string, cfg RuntimeConfig) []any {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	isDS := isDeepSeekModelKey(modelKey)
+
+	// Identify fixed-tail tool result indices to protect verbatim
+	protectedTool := map[int]bool{}
+	if cfg.ToolResultKeepChars > 0 && cfg.ToolResultProtectTail > 0 {
+		var toolIdxs []int
+		for i, item := range msgs {
+			if m, ok := item.(map[string]any); ok && strings.EqualFold(asString(m["role"]), "tool") {
+				toolIdxs = append(toolIdxs, i)
+			}
+		}
+		start := len(toolIdxs) - cfg.ToolResultProtectTail
+		if start < 0 {
+			start = 0
+		}
+		for _, idx := range toolIdxs[start:] {
+			protectedTool[idx] = true
+		}
+	}
+
+	var sysParts []string
+	var firstSysIdx = -1
+	out := make([]any, 0, len(msgs))
+	for i, item := range msgs {
+		m, ok := item.(map[string]any)
+		if !ok || m == nil {
+			out = append(out, item)
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(asString(m["role"])))
+		if cfg.MergeSystemMessages && (role == "system" || role == "developer") {
+			txt := strings.TrimSpace(extractPlainText(m["content"]))
+			if txt != "" {
+				sysParts = append(sysParts, txt)
+			}
+			if firstSysIdx < 0 {
+				firstSysIdx = len(out)
+			}
+			continue
+		}
+		if role == "tool" {
+			if cfg.ToolResultKeepChars > 0 && !protectedTool[i] {
+				if s, ok := m["content"].(string); ok {
+					m["content"] = shrinkToolResultText(s, cfg.ToolResultKeepChars)
+				}
+			}
+			if m["content"] == nil {
+				m["content"] = ""
+			}
+		}
+		if role == "assistant" {
+			if isDS && m["content"] == nil {
+				m["content"] = ""
+			}
+			if tcs, ok := m["tool_calls"].([]any); ok {
+				for _, rtc := range tcs {
+					tc, _ := rtc.(map[string]any)
+					if tc == nil {
+						continue
+					}
+					fn, _ := tc["function"].(map[string]any)
+					if fn == nil {
+						continue
+					}
+					switch args := fn["arguments"].(type) {
+					case string:
+					case nil:
+						fn["arguments"] = ""
+					default:
+						if b, err := json.Marshal(args); err == nil {
+							fn["arguments"] = string(b)
+						}
+					}
+				}
+			}
+		}
+		out = append(out, m)
+	}
+	if len(sysParts) > 0 {
+		merged := map[string]any{"role": "system", "content": strings.Join(sysParts, "\n\n")}
+		out = append([]any{merged}, out...)
+	}
+	return out
+}
+
+func normalizeOutboundTools(raw any) []any {
+	list, ok := raw.([]any)
+	if !ok || len(list) == 0 {
+		return nil
+	}
+	norm := make([]any, 0, len(list))
+	for _, it := range list {
+		t, ok := it.(map[string]any)
+		if !ok || t == nil {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(asString(t["type"])))
+		if kind != "" && kind != "function" {
+			// Drop unsupported non-function tool types (e.g. namespace, web_search) to prevent 400.
+			continue
+		}
+		if _, hasFn := t["function"]; !hasFn && asString(t["name"]) != "" {
+			fn := map[string]any{
+				"name":        asString(t["name"]),
+				"description": asString(t["description"]),
+			}
+			if params, ok := t["parameters"]; ok && params != nil {
+				fn["parameters"] = params
+			} else {
+				fn["parameters"] = map[string]any{}
+			}
+			if strict, ok := t["strict"]; ok {
+				fn["strict"] = strict
+			}
+			norm = append(norm, map[string]any{"type": "function", "function": fn})
+			continue
+		}
+		norm = append(norm, t)
+	}
+	return norm
+}
+
+func (s *Service) buildQoderPayloadMap(prep preparedExecution, cs *CosySession, meta ModelMeta) (map[string]any, string, string) {
 	cloned := deepCopyValue(prep.OpenAIBody).(map[string]any)
 	sanitizeToolSchemas(cloned, meta.UpstreamKey)
 	s.applyKnownToolRefFixes(cloned, refModelKey(prep.Cred.Provider, meta.UpstreamKey))
 
 	msgs, _ := cloned["messages"].([]any)
-	if prep.Config.IdentityGuard && len(msgs) > 0 {
-		applyIdentityGuard(msgs)
-	}
+	msgs = prepareOutboundMessages(msgs, meta.UpstreamKey, prep.Config)
 	sessionKey := prep.Cred.accountKey() + "|" + firstNonEmpty(prep.SessionSeed, "default")
 	if prep.Config.DeepSeekReasoningBackfill && len(msgs) > 0 {
 		s.backfillDeepSeekReasoning(sessionKey, meta.UpstreamKey, msgs)
+	}
+	if prep.Config.IdentityGuard && len(msgs) > 0 {
+		applyIdentityGuard(msgs)
 	}
 
 	prompt := ""
@@ -399,11 +563,19 @@ func (s *Service) buildQoderPayloadMap(prep preparedExecution, cs *CosySession, 
 		maxTokens = v
 	}
 
+	params := map[string]any{
+		"max_tokens": maxTokens,
+	}
 	isReasoning := meta.Reasoning
-	if prep.Effort == "none" {
-		isReasoning = false
-	} else if prep.Effort != "" {
-		isReasoning = true
+	if prep.Effort != "" {
+		normEffort, _ := normalizeReasoningEffort(prep.Effort, meta)
+		if normEffort == "none" {
+			isReasoning = false
+			params["reasoning_effort"] = "none"
+		} else if normEffort != "" {
+			isReasoning = true
+			params["reasoning_effort"] = normEffort
+		}
 	}
 
 	ctxLen := meta.ContextLength
@@ -411,10 +583,33 @@ func (s *Service) buildQoderPayloadMap(prep preparedExecution, cs *CosySession, 
 		ctxLen = 180000
 	}
 
+	isCLI := strings.EqualFold(prep.Config.CosyProfile, "cli")
+	sessionType := "app"
+	bizProduct := "app"
+	if isCLI {
+		sessionType = "qodercli"
+		bizProduct = "cli"
+	}
+
+	modelConfig := map[string]any{
+		"key":              meta.UpstreamKey,
+		"display_name":     firstNonEmpty(meta.DisplayName, meta.ID),
+		"model":            "",
+		"format":           "openai",
+		"is_vl":            meta.Vision,
+		"is_reasoning":     isReasoning,
+		"api_key":          "",
+		"url":              "",
+		"source":           "system",
+		"max_input_tokens": ctxLen,
+	}
+	modelConfigCopy := deepCopyValue(modelConfig).(map[string]any)
+
 	nid := randomUUID()
+	reqSetID := randomUUID()
 	body := map[string]any{
 		"request_id":       nid,
-		"request_set_id":   randomUUID(),
+		"request_set_id":   reqSetID,
 		"chat_record_id":   nid,
 		"session_id":       randomUUID(),
 		"stream":           true,
@@ -427,29 +622,21 @@ func (s *Service) buildQoderPayloadMap(prep preparedExecution, cs *CosySession, 
 		"chat_prompt":      "",
 		"image_urls":       nil,
 		"aliyun_user_type": firstNonEmpty(cs.Identity.UserType, "personal_standard"),
-		"session_type":     "qoder",
+		"session_type":     sessionType,
 		"agent_id":         "agent_common",
 		"task_id":          "common",
-		"parameters": map[string]any{
-			"max_tokens": maxTokens,
-		},
+		"parameters":       params,
 		"business": map[string]any{
-			"id":       randomUUID(),
-			"begin_at": s.now().UnixMilli(),
-			"name":     bizName,
+			"id":        randomUUID(),
+			"begin_at":  s.now().UnixMilli(),
+			"name":      bizName,
+			"product":   bizProduct,
+			"type":      "agent",
+			"stage":     "start",
+			"model_key": meta.UpstreamKey,
+			"version":   CosyVersion,
 		},
-		"model_config": map[string]any{
-			"key":              meta.UpstreamKey,
-			"display_name":     firstNonEmpty(meta.DisplayName, meta.ID),
-			"model":            "",
-			"format":           "openai",
-			"is_vl":            meta.Vision,
-			"is_reasoning":     isReasoning,
-			"api_key":          "",
-			"url":              "",
-			"source":           "system",
-			"max_input_tokens": ctxLen,
-		},
+		"model_config": modelConfig,
 		"chat_context": map[string]any{
 			"chatPrompt": "",
 			"features":   []any{},
@@ -457,16 +644,16 @@ func (s *Service) buildQoderPayloadMap(prep preparedExecution, cs *CosySession, 
 			"text":       map[string]any{"type": "text", "text": prompt},
 			"extra": map[string]any{
 				"context":         []any{},
-				"modelConfig":     map[string]any{"key": meta.UpstreamKey, "is_reasoning": isReasoning},
+				"modelConfig":     modelConfigCopy,
 				"originalContent": map[string]any{"type": "text", "text": prompt},
 			},
 		},
 		"messages": msgs,
 	}
-	if tools, ok := cloned["tools"]; ok && tools != nil {
+	if tools := normalizeOutboundTools(cloned["tools"]); len(tools) > 0 {
 		body["tools"] = tools
 	}
-	return body, sessionKey
+	return body, sessionKey, reqSetID
 }
 
 func encodeAndCheckBodySize(bodyMap map[string]any, maxBodyMB int) ([]byte, error) {
@@ -548,6 +735,45 @@ func (s *Service) recordUpstreamOutcome(cred ResolvedCredential, model string, s
 	}
 }
 
+// releaseQueueLease sends a best-effort POST /algo/api/v2/service/ask/finish?Encode=1
+// to free a stuck upstream queue lease after a 10605/RESOURCE_LIMIT response (desktop 0.6.12).
+func (s *Service) releaseQueueLease(callbackID string, cred ResolvedCredential, cs *CosySession, modelKey, requestSetID string, beganMS int64, cosyProfile string) {
+	if s.RPC == nil || cs == nil || strings.TrimSpace(requestSetID) == "" || len(cred.Site.ChatGateways) == 0 {
+		return
+	}
+	now := s.now()
+	elapsed := now.UnixMilli() - beganMS
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	inner, err := json.Marshal(map[string]any{
+		"model_key":      modelKey,
+		"request_set_id": requestSetID,
+		"user_id":        cs.Identity.UID,
+		"time_consumed":  elapsed,
+	})
+	if err != nil {
+		return
+	}
+	outer, err := json.Marshal(map[string]any{
+		"payload":       string(inner),
+		"encodeVersion": "1",
+	})
+	if err != nil {
+		return
+	}
+	encoded, err := EncodeCosyBody(outer)
+	if err != nil {
+		return
+	}
+	h, err := cs.BuildCosyHeadersWithProfile(QueueFinishPathSig, encoded, "application/json", now, nil, cosyProfile, false)
+	if err != nil {
+		return
+	}
+	target := strings.TrimRight(cred.Site.ChatGateways[0], "/") + QueueFinishPath
+	_, _ = s.doHTTP(callbackID, http.MethodPost, target, h, []byte(encoded))
+}
+
 // ---------- Qoder SSE Envelope Decoder ----------
 
 type qoderSSEDecoder struct {
@@ -555,8 +781,16 @@ type qoderSSEDecoder struct {
 	currentEvent string
 	dataLines    []string
 	norm         *openAIStreamNormalizer
+	dsml         *dsmlStreamFilter
 	identityOn   bool
 	finished     bool
+
+	// Empty-turn detection (issue #181)
+	hasVisibleText bool
+	hasToolCalls   bool
+
+	// Optional queue-lease release metadata (0.6.12)
+	onQueue func()
 
 	// Accumulated for DeepSeek multi-turn reasoning backfill
 	textBuf      strings.Builder
@@ -566,6 +800,7 @@ type qoderSSEDecoder struct {
 func newQoderSSEDecoder(displayModel string, identityOn bool) *qoderSSEDecoder {
 	return &qoderSSEDecoder{
 		norm:       newOpenAIStreamNormalizer(displayModel),
+		dsml:       newDSMLStreamFilter(displayModel),
 		identityOn: identityOn,
 	}
 }
@@ -623,6 +858,13 @@ func (d *qoderSSEDecoder) flush() ([][]byte, error) {
 			out = append(out, doneFrames...)
 		}
 	}
+	out = d.dsml.process(out)
+	out = append(out, d.dsml.flush()...)
+	for _, f := range out {
+		if string(f) != "[DONE]" {
+			d.captureReasoning(f)
+		}
+	}
 	return out, nil
 }
 
@@ -634,7 +876,11 @@ func (d *qoderSSEDecoder) handleLine(line []byte) ([][]byte, error) {
 			d.currentEvent = ""
 			if strings.EqualFold(ev, "finish") && !d.finished {
 				d.finished = true
-				return d.norm.processData("[DONE]")
+				frames, err := d.norm.processData("[DONE]")
+				if err != nil {
+					return nil, err
+				}
+				return d.finalizeAndCapture(frames), nil
 			}
 			return nil, nil
 		}
@@ -658,6 +904,16 @@ func (d *qoderSSEDecoder) handleLine(line []byte) ([][]byte, error) {
 	return nil, nil
 }
 
+func (d *qoderSSEDecoder) finalizeAndCapture(frames [][]byte) [][]byte {
+	out := d.dsml.process(frames)
+	for _, f := range out {
+		if string(f) != "[DONE]" {
+			d.captureReasoning(f)
+		}
+	}
+	return out
+}
+
 func (d *qoderSSEDecoder) captureReasoning(chunkJSON []byte) {
 	var m map[string]any
 	if json.Unmarshal(chunkJSON, &m) != nil {
@@ -674,9 +930,15 @@ func (d *qoderSSEDecoder) captureReasoning(chunkJSON []byte) {
 	}
 	if c := asString(delta["content"]); c != "" {
 		d.textBuf.WriteString(c)
+		if strings.TrimSpace(c) != "" {
+			d.hasVisibleText = true
+		}
 	}
 	if r := asString(delta["reasoning_content"]); r != "" {
 		d.reasoningBuf.WriteString(r)
+	}
+	if tcs, ok := delta["tool_calls"].([]any); ok && len(tcs) > 0 {
+		d.hasToolCalls = true
 	}
 }
 
@@ -685,13 +947,21 @@ func (d *qoderSSEDecoder) unwrapEvent(eventName, data string) ([][]byte, error) 
 	if trimmed == "" {
 		if strings.EqualFold(eventName, "finish") && !d.finished {
 			d.finished = true
-			return d.norm.processData("[DONE]")
+			frames, err := d.norm.processData("[DONE]")
+			if err != nil {
+				return nil, err
+			}
+			return d.finalizeAndCapture(frames), nil
 		}
 		return nil, nil
 	}
 	if trimmed == "[DONE]" {
 		d.finished = true
-		return d.norm.processData("[DONE]")
+		frames, err := d.norm.processData("[DONE]")
+		if err != nil {
+			return nil, err
+		}
+		return d.finalizeAndCapture(frames), nil
 	}
 
 	// Unwrap Qoder outer envelope: {"headers":...,"body":"<inner>","statusCodeValue":200}
@@ -709,6 +979,9 @@ func (d *qoderSSEDecoder) unwrapEvent(eventName, data string) ([][]byte, error) 
 				if detail == "" {
 					detail = trimmed
 				}
+				if _, queued := ParseQueueSignal(detail); queued && d.onQueue != nil {
+					d.onQueue()
+				}
 				return nil, classifyEnvelopeStatus(status, detail, d.identityOn)
 			}
 		}
@@ -716,6 +989,9 @@ func (d *qoderSSEDecoder) unwrapEvent(eventName, data string) ([][]byte, error) 
 			var innerObj map[string]any
 			if json.Unmarshal([]byte(inner), &innerObj) == nil && innerObj != nil {
 				if code := asString(innerObj["code"]); code != "" && code != "0" && code != "200" {
+					if _, queued := ParseQueueSignal(inner); queued && d.onQueue != nil {
+						d.onQueue()
+					}
 					return nil, classifyEnvelopeStatus(http.StatusBadGateway, inner, d.identityOn)
 				}
 			}
@@ -723,12 +999,7 @@ func (d *qoderSSEDecoder) unwrapEvent(eventName, data string) ([][]byte, error) 
 			if err != nil {
 				return nil, err
 			}
-			for _, f := range frames {
-				if string(f) != "[DONE]" {
-					d.captureReasoning(f)
-				}
-			}
-			return frames, nil
+			return d.finalizeAndCapture(frames), nil
 		}
 	}
 
@@ -736,12 +1007,7 @@ func (d *qoderSSEDecoder) unwrapEvent(eventName, data string) ([][]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	for _, f := range frames {
-		if string(f) != "[DONE]" {
-			d.captureReasoning(f)
-		}
-	}
-	return frames, nil
+	return d.finalizeAndCapture(frames), nil
 }
 
 func classifyEnvelopeStatus(status int, detail string, identityOn bool) *pluginabi.Error {
@@ -870,6 +1136,21 @@ func aggregateOpenAIChunks(oaiChunks [][]byte, displayModel string) ([]byte, err
 		}
 	}
 
+	// Non-streaming DeepSeek DSML tool-call recovery fallback (issue #51)
+	if len(toolOrder) == 0 && strings.Contains(textBuf.String(), "DSML") {
+		if dsmlCalls, clean := ParseDSMLToolCalls(textBuf.String()); len(dsmlCalls) > 0 {
+			for i, c := range dsmlCalls {
+				toolMap[i] = c
+				toolOrder = append(toolOrder, i)
+			}
+			textBuf.Reset()
+			textBuf.WriteString(clean)
+			if finish == "stop" {
+				finish = "tool_calls"
+			}
+		}
+	}
+
 	msg := map[string]any{"role": "assistant", "content": textBuf.String()}
 	if thinkBuf.Len() > 0 {
 		msg["reasoning_content"] = thinkBuf.String()
@@ -881,7 +1162,8 @@ func aggregateOpenAIChunks(oaiChunks [][]byte, displayModel string) ([]byte, err
 		}
 		msg["tool_calls"] = tcs
 		if textBuf.Len() == 0 {
-			msg["content"] = nil
+			// Use empty string (never null) for DeepSeek/Kimi multi-turn compatibility.
+			msg["content"] = ""
 		}
 		if finish == "stop" {
 			finish = "tool_calls"
@@ -911,7 +1193,8 @@ func (s *Service) openQoderStream(prep preparedExecution, meta ModelMeta, callba
 		if csErr != nil {
 			return upstreamStream{}, nil, "", csErr
 		}
-		bodyMap, sKey := s.buildQoderPayloadMap(prep, cs, meta)
+		bodyMap, sKey, reqSetID := s.buildQoderPayloadMap(prep, cs, meta)
+		beganMS := s.now().UnixMilli()
 		encoded, encErr := encodeAndCheckBodySize(bodyMap, prep.Config.MaxBodyMB)
 		if encErr != nil {
 			return upstreamStream{}, nil, "", encErr
@@ -920,12 +1203,12 @@ func (s *Service) openQoderStream(prep preparedExecution, meta ModelMeta, callba
 			"x-model-key":    meta.UpstreamKey,
 			"x-model-source": "system",
 		}
-		headers, hErr := cs.BuildCosyHeaders(ChatPathSig, string(encoded), "text/event-stream", s.now(), extra)
+		headers, hErr := cs.BuildCosyHeadersWithProfile(ChatPathSig, string(encoded), "text/event-stream", s.now(), extra, prep.Config.CosyProfile, true)
 		if hErr != nil {
 			return upstreamStream{}, nil, "", hErr
 		}
 
-		// Multi-host failover (International: api3.qoder.sh -> api2.qoder.sh)
+		// Multi-host failover (International 0.6.12: api.qoder.sh -> api3 -> api2 -> api1)
 		var lastHostErr error
 		var retrySameModel bool
 		for _, base := range prep.Cred.Site.ChatGateways {
@@ -938,6 +1221,9 @@ func (s *Service) openQoderStream(prep preparedExecution, meta ModelMeta, callba
 			if cand.Status < 200 || cand.Status >= 300 {
 				errBody := s.readStreamErrorBody(cand.ID)
 				s.closeUpstreamStream(cand.ID)
+				if _, queued := ParseQueueSignal(string(errBody)); queued && prep.Config.QueueProtocol {
+					s.releaseQueueLease(callbackID, prep.Cred, cs, meta.UpstreamKey, reqSetID, beganMS, prep.Config.CosyProfile)
+				}
 				if isAuthStatus(cand.Status) && !isQuotaOrRateLimit(cand.Status, errBody) && !authRetried {
 					if _, queued := ParseQueueSignal(string(errBody)); !queued {
 						authRetried = true
@@ -959,7 +1245,14 @@ func (s *Service) openQoderStream(prep preparedExecution, meta ModelMeta, callba
 				}
 				return upstreamStream{}, nil, sKey, abiErr
 			}
-			return cand, newQoderSSEDecoder(prep.DisplayModel, prep.Config.IdentityGuard), sKey, nil
+			dec := newQoderSSEDecoder(prep.DisplayModel, prep.Config.IdentityGuard)
+			if prep.Config.QueueProtocol {
+				csCopy := cs
+				dec.onQueue = func() {
+					s.releaseQueueLease(callbackID, prep.Cred, csCopy, meta.UpstreamKey, reqSetID, beganMS, prep.Config.CosyProfile)
+				}
+			}
+			return cand, dec, sKey, nil
 		}
 		if retrySameModel {
 			continue
@@ -1031,6 +1324,16 @@ func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, e
 			}
 		}
 		s.closeUpstreamStream(up.ID)
+
+		if streamErr == nil && !dec.hasVisibleText && !dec.hasToolCalls {
+			// Empty-turn guard (issue #181): reasoning-only or content-free stop fails retryably.
+			streamErr = &pluginabi.Error{
+				Code:       "upstream_empty_turn",
+				Message:    "cpa-qoder: upstream completed turn with no visible content or tool calls",
+				HTTPStatus: http.StatusBadGateway,
+				Retryable:  true,
+			}
+		}
 
 		if streamErr != nil {
 			abiErr := asABIError(streamErr)
@@ -1179,11 +1482,17 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 			s.recordEvent(prep.Cred, prep.DisplayModel, meta.UpstreamKey, false, abiErr.Message)
 			return nil, abiErr
 		}
-		if len(preFrames) == 0 && eof {
+		if (len(preFrames) == 0 || (!dec.hasVisibleText && !dec.hasToolCalls)) && eof {
 			s.closeUpstreamStream(candUp.ID)
+			code := "upstream_empty_stream"
+			msg := "cpa-qoder: upstream closed stream without emitting output"
+			if len(preFrames) > 0 {
+				code = "upstream_empty_turn"
+				msg = "cpa-qoder: upstream completed turn with no visible content or tool calls"
+			}
 			emptyErr := &pluginabi.Error{
-				Code:       "upstream_empty_stream",
-				Message:    "cpa-qoder: upstream closed stream without emitting output",
+				Code:       code,
+				Message:    msg,
 				HTTPStatus: http.StatusBadGateway,
 				Retryable:  true,
 			}
@@ -1223,6 +1532,15 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 	go func() {
 		defer s.wg.Done()
 		streamErr := s.pumpQoderSSE(up.ID, streamID, prep.ClientProto, activeDec, activeAnth, activeResp, bufferedFrames, upstreamDone)
+		if streamErr == nil && !activeDec.hasVisibleText && !activeDec.hasToolCalls {
+			// Empty-turn guard (issue #181): reasoning-only or content-free stop fails retryably.
+			streamErr = &pluginabi.Error{
+				Code:       "upstream_empty_turn",
+				Message:    "cpa-qoder: upstream completed turn with no visible content or tool calls",
+				HTTPStatus: http.StatusBadGateway,
+				Retryable:  true,
+			}
+		}
 		if streamErr == nil {
 			if prep.Config.DeepSeekReasoningBackfill {
 				s.rememberDeepSeekReasoning(activeSessKey, selectedMeta.UpstreamKey, activeDec.textBuf.String(), activeDec.reasoningBuf.String())

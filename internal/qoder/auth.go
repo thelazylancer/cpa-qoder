@@ -335,9 +335,15 @@ func (s *Service) pollLogin(req pluginapi.AuthLoginPollRequest, callbackID strin
 	q.Set("nonce", sess.Nonce)
 	q.Set("verifier", sess.Verifier)
 	q.Set("challenge_method", "S256")
-	pollURL := sess.Site.OpenAPIBase + deviceTokenPollPath + "?" + q.Encode()
-
-	resp, err := s.doHTTP(callbackID, http.MethodGet, pollURL, http.Header{"Accept": {"application/json"}}, nil)
+	var resp pluginapi.HTTPResponse
+	var err error
+	for _, base := range sess.Site.openAPICandidates() {
+		pollURL := base + deviceTokenPollPath + "?" + q.Encode()
+		resp, err = s.doHTTP(callbackID, http.MethodGet, pollURL, http.Header{"Accept": {"application/json"}}, nil)
+		if err == nil && resp.StatusCode < 500 {
+			break
+		}
+	}
 	if err != nil {
 		return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusPending}, nil
 	}
@@ -529,7 +535,14 @@ func (s *Service) fetchUserInfo(callbackID string, site SiteProfile, token strin
 		"Authorization": {"Bearer " + token},
 		"Accept":        {"application/json"},
 	}
-	resp, err := s.doHTTP(callbackID, http.MethodGet, site.OpenAPIBase+userInfoPath, h, nil)
+	var resp pluginapi.HTTPResponse
+	var err error
+	for _, base := range site.openAPICandidates() {
+		resp, err = s.doHTTP(callbackID, http.MethodGet, base+userInfoPath, h, nil)
+		if err == nil && resp.StatusCode < 500 {
+			break
+		}
+	}
 	if err != nil {
 		return userInfoData{}, err
 	}
@@ -561,15 +574,20 @@ func (s *Service) fetchPlanName(callbackID string, site SiteProfile, token strin
 		"Authorization": {"Bearer " + token},
 		"Accept":        {"application/json"},
 	}
-	resp, err := s.doHTTP(callbackID, http.MethodGet, site.OpenAPIBase+userPlanPath, h, nil)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return ""
+	for _, base := range site.openAPICandidates() {
+		resp, err := s.doHTTP(callbackID, http.MethodGet, base+userPlanPath, h, nil)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			continue
+		}
+		var raw map[string]any
+		if json.Unmarshal(resp.Body, &raw) != nil || raw == nil {
+			continue
+		}
+		if name := firstNonEmpty(asString(raw["plan_tier_name"]), asString(raw["planName"])); name != "" {
+			return name
+		}
 	}
-	var raw map[string]any
-	if json.Unmarshal(resp.Body, &raw) != nil || raw == nil {
-		return ""
-	}
-	return firstNonEmpty(asString(raw["plan_tier_name"]), asString(raw["planName"]))
+	return ""
 }
 
 func (s *Service) parseAuth(req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, error) {
