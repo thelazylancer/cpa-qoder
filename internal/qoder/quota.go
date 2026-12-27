@@ -110,7 +110,7 @@ func (s *Service) fetchQuotaSnapshot(callbackID string, cred ResolvedCredential,
 		var err error
 		for _, base := range cred.Site.openAPICandidates() {
 			resp, err = s.doHTTP(callbackID, http.MethodGet, base+legacyQuotaPath, h, nil)
-			if err == nil && resp.StatusCode < 500 {
+			if err == nil && resp.StatusCode < 500 && !isRegionOrHostNotFound(resp.StatusCode, resp.Body) {
 				break
 			}
 		}
@@ -406,7 +406,7 @@ func (s *Service) checkinAccount(callbackID string, cred ResolvedCredential) Che
 	for _, base := range cred.Site.openAPICandidates() {
 		listResp, err = s.doHTTP(callbackID, http.MethodGet, base+campaignsPath+"?forceRefresh=true", headers, nil)
 		activeBase = base
-		if err == nil && listResp.StatusCode < 500 {
+		if err == nil && listResp.StatusCode < 500 && !isRegionOrHostNotFound(listResp.StatusCode, listResp.Body) {
 			break
 		}
 	}
@@ -551,7 +551,7 @@ func (s *Service) claimProUpgrade(callbackID string, cred ResolvedCredential) (o
 	for _, base := range cred.Site.openAPICandidates() {
 		eligResp, err = s.doHTTP(callbackID, http.MethodGet, base+proEligibilityPath, headers, nil)
 		activeBase = base
-		if err == nil && eligResp.StatusCode < 500 {
+		if err == nil && eligResp.StatusCode < 500 && !isRegionOrHostNotFound(eligResp.StatusCode, eligResp.Body) {
 			break
 		}
 	}

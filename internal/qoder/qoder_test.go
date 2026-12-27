@@ -622,8 +622,8 @@ func TestMultiProtocolFailoverAndPreCommitBuffering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("execute openai failed: %v", err)
 	}
-	if len(seenHosts) < 2 || seenHosts[0] != "api.qoder.sh" || seenHosts[1] != "api3.qoder.sh" {
-		t.Fatalf("expected api.qoder.sh -> api3.qoder.sh failover, got %v", seenHosts)
+	if len(seenHosts) < 2 || seenHosts[0] != "api3.qoder.sh" || seenHosts[1] != "api2.qoder.sh" {
+		t.Fatalf("expected api3.qoder.sh -> api2.qoder.sh failover, got %v", seenHosts)
 	}
 	if !strings.Contains(string(oaiRes.Payload), "Hi there") || !strings.Contains(string(oaiRes.Payload), "thinking") {
 		t.Fatalf("unexpected openai payload: %s", string(oaiRes.Payload))
@@ -1112,5 +1112,68 @@ func TestQoder0612ProtocolDeepSeekHardeningAndP2(t *testing.T) {
 	abiEmpty := asABIError(emptyErr)
 	if abiEmpty == nil || abiEmpty.Code != "upstream_empty_turn" || !abiEmpty.Retryable {
 		t.Fatalf("expected retryable upstream_empty_turn, got %#v", abiEmpty)
+	}
+}
+
+func TestRegionNotFound404Failover(t *testing.T) {
+	fh := newFakeHost()
+	svc := NewService(fh.rpc, "0.2.1")
+	svc.Now = func() time.Time { return time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC) }
+
+	// OpenAPI 404 Region Not Found falls over from primary -> fallback host
+	var uiHosts []string
+	site := SiteProfile{
+		ID:               "global",
+		ProviderID:       ProviderIntl,
+		OpenAPIBase:      "https://api.qoder.sh",
+		OpenAPIFallbacks: []string{"https://openapi.qoder.sh"},
+		ChatGateways:     []string{"https://api.qoder.sh", "https://api3.qoder.sh"},
+	}
+	fh.httpHandler = func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		u, _ := url.Parse(req.URL)
+		uiHosts = append(uiHosts, u.Host)
+		if u.Host == "api.qoder.sh" {
+			return pluginapi.HTTPResponse{StatusCode: http.StatusNotFound, Body: []byte("Region Not Found")}, nil
+		}
+		return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"userId":"u1","name":"Alice","userType":"personal_standard"}`)}, nil
+	}
+	info, err := svc.fetchUserInfo("cb", site, "dt-1")
+	if err != nil || info.UserID != "u1" {
+		t.Fatalf("fetchUserInfo failed to failover on 404 Region Not Found: err=%v info=%+v", err, info)
+	}
+	if len(uiHosts) != 2 || uiHosts[0] != "api.qoder.sh" || uiHosts[1] != "openapi.qoder.sh" {
+		t.Fatalf("unexpected OpenAPI failover hosts: %v", uiHosts)
+	}
+
+	// Chat 404 Region Not Found falls over from api.qoder.sh -> api3.qoder.sh
+	var chatHosts []string
+	fh.streamOpen = func(req pluginapi.HTTPRequest) (upstreamStream, []streamChunk, error) {
+		u, _ := url.Parse(req.URL)
+		chatHosts = append(chatHosts, u.Host)
+		if u.Host == "api.qoder.sh" {
+			return upstreamStream{Status: http.StatusNotFound}, []streamChunk{{Payload: []byte("Region Not Found"), Done: true}}, nil
+		}
+		okSSE := "data: {\"statusCodeValue\":200,\"body\":\"{\\\"id\\\":\\\"r9\\\",\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"content\\\":\\\"OK\\\"},\\\"finish_reason\\\":\\\"stop\\\"}]}\"}\n\nevent: finish\n\n"
+		return upstreamStream{Status: http.StatusOK}, []streamChunk{{Payload: []byte(okSSE), Done: true}}, nil
+	}
+	cs, _ := NewCosySession(CosyIdentity{UID: "u1", SecurityOauthToken: "dt-1"}, "mid-1", "mtok-1", "mtype-1", svc.now())
+	svc.mu.Lock()
+	cred := ResolvedCredential{Provider: ProviderIntl, Site: site, UID: "u1", Token: "dt-1"}
+	svc.cosySessions[cred.cacheKey()] = cs
+	svc.mu.Unlock()
+	prep := preparedExecution{
+		Cred:         cred,
+		ClientProto:  protoOpenAIChat,
+		DisplayModel: "deepseek-v4-pro",
+		Config:       DefaultRuntimeConfig(),
+		OpenAIBody:   map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hi"}}},
+	}
+	up, _, _, err := svc.openQoderStream(prep, svc.lookupModelMeta(ProviderIntl, "dmodel"), "cb")
+	if err != nil {
+		t.Fatalf("openQoderStream failed to failover on 404 Region Not Found: %v", err)
+	}
+	svc.closeUpstreamStream(up.ID)
+	if len(chatHosts) != 2 || chatHosts[0] != "api.qoder.sh" || chatHosts[1] != "api3.qoder.sh" {
+		t.Fatalf("unexpected Chat failover hosts: %v", chatHosts)
 	}
 }

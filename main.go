@@ -69,7 +69,7 @@ import (
 	"github.com/thelazylancer/cpa-qoder/internal/qoder"
 )
 
-var version = "0.2.0"
+var version = "0.2.1"
 
 var svc = qoder.NewService(callHost, version)
 

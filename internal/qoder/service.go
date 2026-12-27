@@ -76,7 +76,7 @@ func NewService(rpc RPC, version string) *Service {
 	return &Service{
 		ctx:            ctx,
 		cancel:         cancel,
-		version:        firstNonEmpty(version, "0.2.0"),
+		version:        firstNonEmpty(version, "0.2.1"),
 		cfg:            DefaultRuntimeConfig(),
 		RPC:            rpc,
 		policy:         HostPolicy{},

@@ -1208,7 +1208,7 @@ func (s *Service) openQoderStream(prep preparedExecution, meta ModelMeta, callba
 			return upstreamStream{}, nil, "", hErr
 		}
 
-		// Multi-host failover (International 0.6.12: api.qoder.sh -> api3 -> api2 -> api1)
+		// Multi-host failover (International: api3 -> api2 -> api.qoder.sh -> api1)
 		var lastHostErr error
 		var retrySameModel bool
 		for _, base := range prep.Cred.Site.ChatGateways {
@@ -1223,6 +1223,10 @@ func (s *Service) openQoderStream(prep preparedExecution, meta ModelMeta, callba
 				s.closeUpstreamStream(cand.ID)
 				if _, queued := ParseQueueSignal(string(errBody)); queued && prep.Config.QueueProtocol {
 					s.releaseQueueLease(callbackID, prep.Cred, cs, meta.UpstreamKey, reqSetID, beganMS, prep.Config.CosyProfile)
+				}
+				if isRegionOrHostNotFound(cand.Status, errBody) {
+					lastHostErr = s.classifyQoderError(cand.Status, errBody, prep.Config.IdentityGuard)
+					continue
 				}
 				if isAuthStatus(cand.Status) && !isQuotaOrRateLimit(cand.Status, errBody) && !authRetried {
 					if _, queued := ParseQueueSignal(string(errBody)); !queued {

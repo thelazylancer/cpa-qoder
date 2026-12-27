@@ -77,18 +77,19 @@ func (p SiteProfile) openAPICandidates() []string {
 }
 
 var (
-	// SiteIntl is the primary default profile (Qoder Global, aligned with desktop 0.6.12).
-	// Primary host is api.qoder.sh with fallbacks api3 -> api2 -> api1 (openapi fallback openapi.qoder.sh).
+	// SiteIntl is the primary default profile (Qoder Global).
+	// Prioritizes openapi.qoder.sh / api3.qoder.sh / api2.qoder.sh because api.qoder.sh
+	// can return HTTP 404 "Region Not Found" depending on account/edge routing.
 	SiteIntl = SiteProfile{
 		ID:                "global",
 		Label:             "Global",
 		ProviderID:        ProviderIntl,
 		ProviderName:      ProviderIntlName,
 		DeviceLoginBase:   "https://qoder.com/device/selectAccounts",
-		OpenAPIBase:       "https://api.qoder.sh",
-		OpenAPIFallbacks:  []string{"https://openapi.qoder.sh"},
-		ChatGateways:      []string{"https://api.qoder.sh", "https://api3.qoder.sh", "https://api2.qoder.sh", "https://api1.qoder.sh"},
-		ModelListGateways: []string{"https://api.qoder.sh", "https://api2.qoder.sh", "https://api3.qoder.sh"},
+		OpenAPIBase:       "https://openapi.qoder.sh",
+		OpenAPIFallbacks:  []string{"https://api.qoder.sh"},
+		ChatGateways:      []string{"https://api3.qoder.sh", "https://api2.qoder.sh", "https://api.qoder.sh", "https://api1.qoder.sh"},
+		ModelListGateways: []string{"https://api2.qoder.sh", "https://api3.qoder.sh", "https://api.qoder.sh"},
 		JobTokenURL:       "https://center.qoder.sh/algo/api/v3/user/jobToken?Encode=1",
 	}
 	SiteCN = SiteProfile{
@@ -144,6 +145,14 @@ func SiteForOrigin(origin string) (SiteProfile, bool) {
 type HostPolicy struct {
 	Allow    []string
 	LookupIP func(ctx context.Context, host string) ([]net.IP, error)
+}
+
+func isRegionOrHostNotFound(status int, body []byte) bool {
+	if status != http.StatusNotFound {
+		return false
+	}
+	low := strings.ToLower(string(body))
+	return strings.Contains(low, "region not found") || strings.Contains(low, "404 page not found")
 }
 
 func isOfficialQoderHost(host string) bool {

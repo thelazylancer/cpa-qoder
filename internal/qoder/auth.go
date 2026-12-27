@@ -340,7 +340,7 @@ func (s *Service) pollLogin(req pluginapi.AuthLoginPollRequest, callbackID strin
 	for _, base := range sess.Site.openAPICandidates() {
 		pollURL := base + deviceTokenPollPath + "?" + q.Encode()
 		resp, err = s.doHTTP(callbackID, http.MethodGet, pollURL, http.Header{"Accept": {"application/json"}}, nil)
-		if err == nil && resp.StatusCode < 500 {
+		if err == nil && resp.StatusCode < 500 && !isRegionOrHostNotFound(resp.StatusCode, resp.Body) {
 			break
 		}
 	}
@@ -539,7 +539,7 @@ func (s *Service) fetchUserInfo(callbackID string, site SiteProfile, token strin
 	var err error
 	for _, base := range site.openAPICandidates() {
 		resp, err = s.doHTTP(callbackID, http.MethodGet, base+userInfoPath, h, nil)
-		if err == nil && resp.StatusCode < 500 {
+		if err == nil && resp.StatusCode < 500 && !isRegionOrHostNotFound(resp.StatusCode, resp.Body) {
 			break
 		}
 	}
